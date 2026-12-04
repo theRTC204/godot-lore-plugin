@@ -66,8 +66,15 @@ if(LORE_DUAL_ARCH)
         message(FATAL_ERROR "lipo failed")
     endif()
 else()
+    set(LORE_CARGO_EXTRA_ARGS "")
+    if(UNIX AND NOT APPLE)
+        # Lore's .cargo/config.toml sets split-debuginfo only for the Windows
+        # and macOS targets, so on x86_64 Linux the debug info stays inside
+        # liblore.so. Have cargo leave it out at link time instead.
+        list(APPEND LORE_CARGO_EXTRA_ARGS --config "profile.${LORE_CARGO_PROFILE}.strip=\"debuginfo\"")
+    endif()
     execute_process(
-        COMMAND "${CARGO_EXECUTABLE}" build --profile "${LORE_CARGO_PROFILE}" -p lore-capi --lib
+        COMMAND "${CARGO_EXECUTABLE}" build --profile "${LORE_CARGO_PROFILE}" -p lore-capi --lib ${LORE_CARGO_EXTRA_ARGS}
         WORKING_DIRECTORY "${LORE_SRC_DIR}"
         RESULT_VARIABLE LORE_CARGO_RESULT
     )
@@ -76,17 +83,6 @@ else()
     endif()
 
     if(UNIX AND NOT APPLE)
-        # Only the Windows/macOS Rust targets set split-debuginfo in
-        # third_party/lore's .cargo/config.toml, so the generic Linux
-        # build ships full embedded DWARF unless stripped here.
-        execute_process(
-            COMMAND strip --strip-debug "${LORE_CARGO_OUT_DIR}/${LORE_SHARED_LIB_NAME}"
-            RESULT_VARIABLE LORE_STRIP_RESULT
-        )
-        if(NOT LORE_STRIP_RESULT EQUAL 0)
-            message(FATAL_ERROR "strip failed")
-        endif()
-
         # No soname patching needed: third_party/lore/lore-capi/build.rs emits
         # -Wl,-soname (Linux) and -install_name @rpath/... (macOS) itself.
     endif()
