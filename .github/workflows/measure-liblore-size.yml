@@ -1,0 +1,103 @@
+name: Measure liblore.so size (release-lto, split-debuginfo)
+
+# Throwaway measurement for EpicGames/lore#163: builds third_party/lore's
+# lore-capi cdylib with the real release-lto profile on both Linux targets,
+# once with the repository's own rustflags and once with
+# -C split-debuginfo=packed added, and reports the sizes.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/measure-liblore-size.yml
+  workflow_dispatch:
+
+jobs:
+  measure:
+    name: ${{ matrix.target }} / ${{ matrix.split }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, env_target: X86_64_UNKNOWN_LINUX_GNU, split: default }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, env_target: X86_64_UNKNOWN_LINUX_GNU, split: packed }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, env_target: AARCH64_UNKNOWN_LINUX_GNU, split: off }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, env_target: AARCH64_UNKNOWN_LINUX_GNU, split: packed }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout Lore submodule
+        run: git submodule update --init third_party/lore
+
+      # Fat-LTO builds leave several GB in target/; make room on the runner.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          [ -x /usr/bin/time ] || { sudo apt-get update -q && sudo apt-get install -y -q time; }
+          df -h /
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The [build] / [target.*] rustflags from Lore's .cargo/config.toml, with
+      # split-debuginfo set per matrix entry. "default" sets none (what
+      # x86_64-unknown-linux-gnu gets today); "off" is what
+      # aarch64-unknown-linux-gnu sets today.
+      - name: Set rustflags
+        shell: bash
+        run: |
+          flags="--cfg tokio_unstable -C force-unwind-tables=yes -C force-frame-pointers=yes --cfg uuid_unstable"
+          if [ "${{ matrix.split }}" != "default" ]; then
+            flags="$flags -C split-debuginfo=${{ matrix.split }}"
+          fi
+          echo "CARGO_TARGET_${{ matrix.env_target }}_RUSTFLAGS=$flags" >> "$GITHUB_ENV"
+          echo "rustflags: $flags"
+
+      - name: Build lore-capi (release-lto)
+        working-directory: third_party/lore
+        run: |
+          rustc --version
+          /usr/bin/time -v cargo build --profile release-lto -p lore-capi --lib 2> >(tee build-stderr.log >&2)
+
+      - name: Measure
+        shell: bash
+        working-directory: third_party/lore
+        run: |
+          out=target/release-lto
+          so=$out/liblore.so
+          mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1000000 }'; }
+          size_of() { stat -c %s "$1"; }
+
+          ls -la "$out"
+          echo "--- .dwp / .dwo files"
+          find target -name '*.dwp' -o -name '*.dwo' | head -20
+
+          lib=$(size_of "$so")
+          dbg_sections=$(readelf -SW "$so" | awk '$2 ~ /^\.debug_/ { s += strtonum("0x" $6) } END { print s + 0 }')
+
+          cp "$so" /tmp/liblore.so
+          objcopy --only-keep-debug /tmp/liblore.so /tmp/liblore.so.debug
+          strip --strip-debug /tmp/liblore.so
+          stripped=$(size_of /tmp/liblore.so)
+          debugfile=$(size_of /tmp/liblore.so.debug)
+
+          dwp=$(find target -name '*.dwp' -newer Cargo.toml -printf '%s\n' | sort -n | tail -1)
+          dwp_line="none"
+          [ -n "$dwp" ] && dwp_line="$(mb "$dwp")"
+
+          peak_kb=$(grep 'Maximum resident set size' build-stderr.log | awk '{print $NF}' | sort -n | tail -1)
+          wall=$(grep 'Elapsed (wall clock)' build-stderr.log | tail -1 | awk '{print $NF}')
+
+          {
+            echo "### ${{ matrix.target }}, split-debuginfo=${{ matrix.split }}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| liblore.so as built | $(mb "$lib") |"
+            echo "| .debug_* sections inside it | $(mb "$dbg_sections") |"
+            echo "| after strip --strip-debug | $(mb "$stripped") |"
+            echo "| objcopy --only-keep-debug file | $(mb "$debugfile") |"
+            echo "| largest .dwp | $dwp_line |"
+            echo "| cargo build wall time | $wall |"
+            echo "| peak RSS of cargo (time -v) | $((peak_kb / 1024)) MiB |"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
