@@ -81,11 +81,8 @@ else()
     if(NOT LORE_CARGO_RESULT EQUAL 0)
         message(FATAL_ERROR "cargo build failed")
     endif()
-
-    if(UNIX AND NOT APPLE)
-        # No soname patching needed: third_party/lore/lore-capi/build.rs emits
-        # -Wl,-soname (Linux) and -install_name @rpath/... (macOS) itself.
-    endif()
+    # No soname patching needed: third_party/lore/lore-capi/build.rs emits
+    # -Wl,-soname (Linux) and -install_name @rpath/... (macOS) itself.
 endif()
 
 execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different
